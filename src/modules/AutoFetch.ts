@@ -1,6 +1,7 @@
 import { itemRef, type ItemRef } from "../utils/item";
 import { autoFetchPref, tokenPref } from "../utils/preferences";
 import { PdfFetcher } from "./PdfFetcher";
+import { JlylLogin } from "./JlylLogin";
 
 const SESSION_TTL = 10 * 60 * 1000;
 
@@ -26,10 +27,11 @@ export class AutoFetch {
   private static connectorCleanup: (() => void)[] = [];
   private static windows = new Map<Window, () => void>();
   private static sessions = new Map<SaveSession, TrackedSession>();
-  private static queue = new Map<number, ItemRef>();
+  private static queue = new Map<number, { ref: ItemRef; resumePending: boolean }>();
   private static draining = false;
   private static authBlocked = false;
   private static tokenRevision = 0;
+  private static authNotice?: Window;
 
   static start() {
     if (this.started || !/^10(?:\.|$)/.test(Zotero.version)) {
@@ -48,8 +50,9 @@ export class AutoFetch {
     this.prefObservers.push(Zotero.Prefs.registerObserver(autoFetchPref, () => this.updateCycle(), true));
     this.prefObservers.push(Zotero.Prefs.registerObserver(tokenPref, () => {
       this.tokenRevision++;
-      this.authBlocked = false;
+      if (Zotero.Prefs.get(tokenPref)) this.resume();
     }));
+    JlylLogin.onSuccess = () => this.resume();
     this.updateCycle();
     this.registerConnector();
   }
@@ -105,11 +108,15 @@ export class AutoFetch {
       this.unregisterWindow(win);
     }
     this.authBlocked = false;
+    JlylLogin.onSuccess = undefined;
   }
 
   private static updateCycle() {
     this.cycle = this.started && Zotero.Prefs.get(autoFetchPref, true) === true ? {} : undefined;
     this.queue.clear();
+    this.authBlocked = false;
+    this.authNotice?.close();
+    this.authNotice = undefined;
     for (const session of this.sessions.keys()) {
       this.forgetSession(session);
     }
@@ -223,38 +230,64 @@ export class AutoFetch {
   }
 
   private static enqueue(refs: ItemRef[]) {
-    if (this.authBlocked) {
-      return;
-    }
     for (const ref of refs) {
       if (!this.queue.has(ref.id) && PdfFetcher.canAutoFetch(ref)) {
-        this.queue.set(ref.id, ref);
+        this.queue.set(ref.id, { ref, resumePending: false });
       }
     }
     void this.drain().catch(() => Zotero.debug("pdf-fetcher: automatic queue failed"));
   }
 
   private static async drain() {
-    if (this.draining) {
+    if (this.draining || this.authBlocked || !this.isActive(this.cycle)) {
       return;
     }
     this.draining = true;
     try {
-      for (const [id, ref] of this.queue) {
-        this.queue.delete(id);
+      for (const [id, task] of this.queue) {
         const cycle = this.cycle;
         const revision = this.tokenRevision;
-        if (await PdfFetcher.fetchItem(ref, () => this.isActive(cycle)) === "auth"
-          && this.isActive(cycle) && revision === this.tokenRevision) {
-          this.authBlocked = true;
-          this.queue.clear();
+        const result = await PdfFetcher.fetchItem(task.ref, () => this.isActive(cycle), task.resumePending);
+        if (!this.isActive(cycle)) break;
+        if (result === "auth") {
+          task.resumePending = true;
+          if (revision === this.tokenRevision) {
+            this.authBlocked = true;
+            this.showLoginNotice(cycle);
+          }
           break;
         }
+        this.queue.delete(id);
       }
     }
     finally {
       this.draining = false;
+      if (!this.authBlocked && this.queue.size && this.isActive(this.cycle)) {
+        void this.drain().catch(() => Zotero.debug("pdf-fetcher: automatic queue failed"));
+      }
     }
+  }
+
+  private static resume() {
+    if (!this.isActive(this.cycle)) return;
+    this.authBlocked = false;
+    this.authNotice?.close();
+    this.authNotice = undefined;
+    void this.drain().catch(() => Zotero.debug("pdf-fetcher: automatic queue failed"));
+  }
+
+  private static showLoginNotice(cycle: object | undefined) {
+    const dialog = new ztoolkit.Dialog(1, 1)
+      .addCell(0, 0, {
+        tag: "description",
+        properties: { textContent: "聚联医疗需要重新登录。自动获取已暂停，待处理文献已保留。" }
+      })
+      .addButton("登录并继续", "login", { callback: () => {
+        if (this.isActive(cycle)) void JlylLogin.open();
+      } })
+      .addButton("稍后", "later")
+      .open("pdf-fetcher：自动获取已暂停");
+    this.authNotice = dialog.window;
   }
 }
 

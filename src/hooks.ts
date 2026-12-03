@@ -1,6 +1,7 @@
 import { AutoFetch } from "./modules/AutoFetch";
 import { Common } from "./modules/Common";
 import { Preferences } from "./modules/Preferences";
+import { JlylLogin } from "./modules/JlylLogin";
 import { createZToolkit } from "./utils/ztoolkit";
 
 async function onStartup() {
@@ -34,6 +35,7 @@ async function onMainWindowUnload(win: Window): Promise<void> {
 
 async function onShutdown(): Promise<void> {
   addon.data.alive = false;
+  JlylLogin.shutdown();
   AutoFetch.stop();
   Common.unregisterAll();
   ztoolkit.unregisterAll();

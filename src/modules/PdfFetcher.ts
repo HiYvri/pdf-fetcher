@@ -1,4 +1,5 @@
-import { JlylClient, JlylLoginRequiredError } from "./JlylClient";
+import { JlylClient, JlylLoginRequiredError, JlylUnexpectedResponseError } from "./JlylClient";
+import { JlylLogin } from "./JlylLogin";
 import { PdfImporter } from "./PdfImporter";
 import { extractItemMetadata, hasPDF, itemRef, writableItem, type ItemRef } from "../utils/item";
 
@@ -16,8 +17,27 @@ export class PdfFetcher {
       this.showProgressLine("未选择有效文献条目", "fail");
       return;
     }
+    let loginAttempted = false;
     for (const item of regularItems) {
-      await this.fetchItem(itemRef(item));
+      const ref = itemRef(item);
+      if (await this.fetchItem(ref) !== "auth") continue;
+      if (loginAttempted) {
+        this.showProgressLine("登录后仍无法通过认证，请到聚联官网检查账号状态。", "fail");
+        break;
+      }
+      loginAttempted = true;
+      const choice = Services.prompt.confirmEx(
+        Zotero.getMainWindow() as unknown as mozIDOMWindowProxy,
+        "pdf-fetcher", "聚联医疗需要登录。完成官网登录后继续本次获取。",
+        Services.prompt.BUTTON_POS_0! * Services.prompt.BUTTON_TITLE_IS_STRING!
+          + Services.prompt.BUTTON_POS_1! * Services.prompt.BUTTON_TITLE_CANCEL!,
+        "登录并继续", "", "", "", { value: false }
+      );
+      if (choice !== 0 || !await JlylLogin.open() || !addon.data.alive) break;
+      if (await this.fetchItem(ref) === "auth") {
+        this.showProgressLine("登录后仍无法通过认证，请到聚联官网检查账号状态。", "fail");
+        break;
+      }
     }
   }
 
@@ -35,7 +55,7 @@ export class PdfFetcher {
   }
 
   // An automatic task supplies a guard for its original enable cycle.
-  static async fetchItem(ref: ItemRef, autoActive?: () => boolean) {
+  static async fetchItem(ref: ItemRef, autoActive?: () => boolean, resumePending = false) {
     const active = () => addon.data.alive && (!autoActive || autoActive());
     if (!active() || this.processing.has(ref.id)) {
       return;
@@ -67,7 +87,7 @@ export class PdfFetcher {
       }
 
       const pending = this.isPending(item);
-      if (autoActive && (pending || this.uncertainSubmissions.has(ref.id))) {
+      if (autoActive && ((pending && !resumePending) || this.uncertainSubmissions.has(ref.id))) {
         return;
       }
       if (!pending) {
@@ -136,12 +156,12 @@ export class PdfFetcher {
     catch (error) {
       if (active()) {
         if (error instanceof JlylLoginRequiredError) {
-          this.showProgressLine(`${error.message}\n请在 Zotero 设置页的 pdf-fetcher 中填写或更新 token。`, "fail");
           return "auth";
         }
         // HTTP and import errors can include signed URLs, so only report the stage.
         Zotero.debug(`pdf-fetcher: ${phase} failed`);
-        this.showProgressLine(`${phase}失败，请检查聚联医疗网站或稍后重试。`, "fail");
+        this.showProgressLine(error instanceof JlylUnexpectedResponseError ? error.message
+          : `${phase}失败，请检查网络、聚联医疗网站或稍后重试。`, "fail");
       }
     }
     finally {

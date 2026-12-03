@@ -25,6 +25,8 @@ function loadSource(url) {
 const { AutoFetch } = loadSource(new URL("../src/modules/AutoFetch", import.meta.url));
 const { PdfFetcher } = loadSource(new URL("../src/modules/PdfFetcher", import.meta.url));
 const { Preferences } = loadSource(new URL("../src/modules/Preferences", import.meta.url));
+const { JlylLogin } = loadSource(new URL("../src/modules/JlylLogin", import.meta.url));
+const { JlylClient, JlylLoginRequiredError, JlylUnexpectedResponseError } = loadSource(new URL("../src/modules/JlylClient", import.meta.url));
 
 const pref = "extensions.zotero.pdfFetcher.autoFetchEnabled";
 const token = "extensions.zotero.pdfFetcher.token";
@@ -52,7 +54,8 @@ function setup(t, { enabled = true, version = "10.0.7" } = {}) {
   const sessions = new Map();
   const values = new Map();
   const observers = new Map();
-  const calls = { submit: [], list: [], url: [], imports: [], messages: [], logs: [], links: [] };
+  const calls = { submit: [], list: [], url: [], imports: [], messages: [], logs: [], links: [],
+    prompts: [], notices: [], loginWindows: [], tokens: [], actorQueries: [], actors: [] };
   const on = {};
   const normalized = (name, full) => full ? name : `extensions.zotero.${name}`;
   const prefs = {
@@ -118,14 +121,62 @@ function setup(t, { enabled = true, version = "10.0.7" } = {}) {
   };
 
   globalThis.addon = { data: { alive: true } };
+  const element = () => ({
+    setAttribute() {}, addEventListener() {}, append() {}, before() {}, textContent: ""
+  });
+  function loginWindow() {
+    const listeners = new Map();
+    const storage = new Map();
+    const content = { location: { origin: "https://jlyl.jlss.vip" },
+      localStorage: { getItem: (key) => storage.get(key) } };
+    const browser = { contentWindow: content, browsingContext: { currentWindowGlobal: {
+      getActor(name) {
+        assert.equal(name, "PdfFetcherLogin");
+        return { async sendQuery(message) {
+          calls.actorQueries.push(message);
+          return content.location.origin === "https://jlyl.jlss.vip" ? storage.get("token") || "" : "";
+        } };
+      }
+    } } };
+    const doc = { createXULElement: element, getElementById: element,
+      querySelector: () => browser };
+    const win = { document: doc, storage, content, browser, closed: false, focused: 0,
+      focus() { win.focused++; },
+      addEventListener(name, callback) { listeners.set(name, callback); },
+      close() { win.closed = true; listeners.get("unload")?.({ target: doc }); },
+      load() { listeners.get("load")?.({ target: doc }); }
+    };
+    calls.loginWindows.push(win);
+    return win;
+  }
+  const mainWindow = { openDialog() {
+    if (on.openError) throw new Error("unavailable");
+    return loginWindow();
+  } };
+  globalThis.Services = { prompt: {
+    BUTTON_POS_0: 1, BUTTON_POS_1: 256, BUTTON_TITLE_IS_STRING: 127, BUTTON_TITLE_CANCEL: 2,
+    confirmEx(...args) { calls.prompts.push(args); return on.confirm?.() ?? 1; },
+    alert() {}
+  } };
+  globalThis.ChromeUtils = {
+    registerWindowActor(name, options) { calls.actors.push({ name, options }); },
+    unregisterWindowActor(name) { calls.actors.push({ removed: name }); }
+  };
   globalThis.ztoolkit = {
     ProgressWindow: class {
       createLine(line) { calls.messages.push(line); return this; }
       show() {}
+    },
+    Dialog: class {
+      constructor() { this.buttons = new Map(); this.window = { close() {} }; }
+      addCell() { return this; }
+      addButton(label, id, options) { this.buttons.set(id, options?.callback); return this; }
+      open() { calls.notices.push(this); return this; }
     }
   };
   globalThis.Zotero = {
     version,
+    getMainWindow: () => mainWindow,
     Prefs: prefs,
     Items: {
       exists: (id) => items.has(id),
@@ -147,6 +198,7 @@ function setup(t, { enabled = true, version = "10.0.7" } = {}) {
           "/search/trans": "submit", "/task/myHelpList": "list", "/task/clickDownload": "url"
         }[new URL(url).pathname];
         const body = JSON.parse(options.body);
+        calls.tokens.push(options.headers.token);
         calls[kind].push(body);
         return on[kind]?.(body) ?? {
           submit: response(), list: response({ dataList: [] }),
@@ -179,7 +231,9 @@ function setup(t, { enabled = true, version = "10.0.7" } = {}) {
   AutoFetch.registerWindow(win);
   t.after(async () => {
     addon.data.alive = false;
+    JlylLogin.shutdown();
     AutoFetch.stop();
+    t.mock.timers.tick(7000);
     await setImmediate();
   });
 
@@ -518,7 +572,7 @@ test("T19 multiwindow hooks restore safely; shutdown/reload cannot revive in-fli
   assert.equal(e.calls.submit.length, 0);
 });
 
-test("T20 missing or rejected token stops the batch; new token allows new items", async (t) => {
+test("T20 missing or rejected token retains the batch; new token restarts it", async (t) => {
   const e = setup(t);
   e.prefs.set(token, "");
   const a = e.article("10.5555/a");
@@ -527,22 +581,27 @@ test("T20 missing or rejected token stops the batch; new token allows new items"
   await setImmediate();
   await e.lookup(b.doi, [b]);
   assert.equal(e.calls.submit.length, 0);
-  assert.equal(e.calls.messages.length, 1);
+  assert.equal(e.calls.notices.length, 1);
 
-  e.prefs.set(token, "stale");
   e.on.submit = () => response({}, 501);
+  e.prefs.set(token, "stale");
+  await setImmediate();
   await e.lookup(a.doi + " " + b.doi, [a, b]);
   await setImmediate();
   assert.equal(e.calls.submit.length, 1);
-  assert.equal(e.calls.messages.length, 2);
-  e.prefs.set(token, "new-token");
+  assert.equal(e.calls.notices.length, 2);
   delete e.on.submit;
+  e.prefs.set(token, "new-token");
+  await setImmediate();
   const c = e.article("10.5555/c");
   await e.lookup(c.doi, [c]);
-  assert.deepEqual(e.calls.submit.map((body) => body.content), [a.doi, c.doi]);
+  assert.deepEqual(e.calls.submit.map((body) => body.content), [a.doi, a.doi]);
   await setImmediate();
   await e.tick();
   assert.equal(e.calls.list.length, 1);
+  await e.tick();
+  await e.tick();
+  assert.deepEqual(e.calls.submit.map((body) => body.content), [a.doi, a.doi, b.doi, c.doi]);
 });
 
 test("T21 read-only, deleted, and moved items cannot receive a PDF", async (t) => {
@@ -628,4 +687,338 @@ test("expired Connector tracking is forgotten without assuming a miss", async (t
   await e.tick(11 * 60 * 1000);
   await e.resolve(session, "a", no);
   assert.equal(e.calls.submit.length, 0);
+});
+
+test("L01 official login is single-flight and commits only after the closed-window check", async (t) => {
+  const e = setup(t);
+  const login = JlylLogin.open();
+  assert.equal(JlylLogin.open(), login);
+  const win = e.calls.loginWindows[0];
+  assert.equal(win.focused, 1);
+  win.load();
+  win.storage.set("token", JSON.stringify("new-session"));
+  e.on.list = () => {
+    assert.equal(e.prefs.get(token), "mock-token");
+    assert.equal(win.closed, e.calls.list.length === 2);
+    return response({ dataList: [] });
+  };
+  await e.tick(1000);
+  assert.equal(await login, true);
+  assert.equal(e.prefs.get(token), "new-session");
+  assert.deepEqual(e.calls.tokens, ["new-session", "new-session"]);
+});
+
+test("L02 cancelling a login preserves old preferences and permits a fresh login", async (t) => {
+  const e = setup(t);
+  const first = JlylLogin.open();
+  e.calls.loginWindows[0].load();
+  e.calls.loginWindows[0].close();
+  assert.equal(await first, false);
+  assert.equal(e.prefs.get(token), "mock-token");
+  const second = JlylLogin.open();
+  const win = e.calls.loginWindows[1];
+  win.load();
+  win.storage.set("token", "plain-token");
+  await e.tick(1000);
+  assert.equal(await second, true);
+});
+
+test("L03 cancellation during validation cannot commit or close a subsequent login", async (t) => {
+  const e = setup(t);
+  const pending = Promise.withResolvers();
+  e.on.list = () => pending.promise;
+  const first = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "candidate");
+  await e.tick(1000);
+  win.close();
+  assert.equal(await first, false);
+  const second = JlylLogin.open();
+  pending.resolve(response({ dataList: [] }));
+  await setImmediate();
+  assert.equal(e.prefs.get(token), "mock-token");
+  assert.equal(e.calls.list.length, 1);
+  assert.equal(e.calls.loginWindows[1].closed, false);
+  JlylLogin.cancel();
+  assert.equal(await second, false);
+});
+
+test("L04 failed post-close validation preserves the old token without logging secrets", async (t) => {
+  const e = setup(t);
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "secret-candidate");
+  e.on.list = () => e.calls.list.length === 1 ? response({ dataList: [] })
+    : response({ message: "secret-candidate" }, 500);
+  await e.tick(1000);
+  assert.equal(await login, false);
+  assert.equal(win.closed, true);
+  assert.equal(e.prefs.get(token), "mock-token");
+  assert.doesNotMatch(JSON.stringify([e.calls.logs, e.calls.messages]), /secret-candidate/);
+});
+
+test("L05 login reads only the official origin and waits for a new candidate after 501", async (t) => {
+  const e = setup(t);
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.content.location.origin = "https://unrelated.invalid";
+  win.storage.set("token", "wrong-origin");
+  await e.tick(1000);
+  assert.equal(e.calls.list.length, 0);
+  win.content.location.origin = "https://jlyl.jlss.vip";
+  e.on.list = () => response({}, 501);
+  await e.tick(1000);
+  await e.tick(5000);
+  assert.equal(e.calls.list.length, 1);
+  assert.equal(e.prefs.get(token), "mock-token");
+  delete e.on.list;
+  win.storage.set("token", "new-candidate");
+  await e.tick(1000);
+  assert.equal(await login, true);
+  assert.equal(e.calls.list.length, 3);
+});
+
+test("L06 malformed task lists never validate a login, but empty lists are valid", async (t) => {
+  const e = setup(t);
+  for (const data of [{}, { dataList: null }, { dataList: [null] }, { dataList: ["row"] }]) {
+    e.on.list = () => response(data);
+    await assert.rejects(JlylClient.listTasks("candidate"), JlylUnexpectedResponseError);
+  }
+  e.on.list = () => response({ dataList: [] });
+  assert.deepEqual(await JlylClient.listTasks("candidate"), []);
+});
+
+test("L07 only explicit authentication failure requests login", async (t) => {
+  const e = setup(t);
+  for (const result of [
+    { status: 403, responseText: JSON.stringify({ code: 403 }) },
+    { status: 200, responseText: "<!doctype html>upstream error" },
+    { status: 502, responseText: "bad gateway" },
+    response({}, 500)
+  ]) {
+    e.on.list = () => result;
+    await assert.rejects(JlylClient.listTasks(), JlylUnexpectedResponseError);
+  }
+  for (const result of [{ status: 401, responseText: "" }, response({}, 501)]) {
+    e.on.list = () => result;
+    await assert.rejects(JlylClient.listTasks(), JlylLoginRequiredError);
+  }
+  e.on.list = () => { throw new Error("offline"); };
+  await assert.rejects(JlylClient.listTasks(), /offline/);
+  assert.equal(e.calls.loginWindows.length, 0);
+});
+
+test("L08 manual batch logs in once, resumes the interrupted item and processes the remainder", async (t) => {
+  const e = setup(t);
+  e.prefs.set(token, "");
+  e.on.confirm = () => 0;
+  const a = e.article("10.5555/login-a");
+  const b = e.article("10.5555/login-b");
+  const batch = PdfFetcher.submitSelectedItems([a, b]);
+  await setImmediate();
+  assert.equal(e.calls.submit.length, 0);
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "new-session");
+  await e.tick(1000);
+  await e.tick();
+  await e.tick();
+  await batch;
+  assert.equal(e.calls.prompts.length, 1);
+  assert.equal(e.calls.loginWindows.length, 1);
+  assert.deepEqual(e.calls.submit.map(b => b.content), [a.doi, b.doi]);
+});
+
+test("L09 manual cancel ends the entire batch and preserves a legacy pending tag", async (t) => {
+  const e = setup(t);
+  e.prefs.set(token, "");
+  const a = e.article();
+  a.addTag(tag, 1);
+  const b = e.article("10.5555/not-submitted");
+  await PdfFetcher.submitSelectedItems([a, b]);
+  assert.equal(e.calls.prompts.length, 1);
+  assert.equal(e.calls.submit.length, 0);
+  assert.equal(e.calls.loginWindows.length, 0);
+  assert.equal(a.hasTag(tag), true);
+  e.on.confirm = () => 0;
+  const again = PdfFetcher.submitSelectedItems([a, b]);
+  await setImmediate();
+  e.calls.loginWindows[0].load();
+  e.calls.loginWindows[0].close();
+  await again;
+  assert.equal(e.calls.submit.length, 0);
+  assert.equal(a.hasTag(tag), true);
+});
+
+test("L10 failed authentication after login ends a batch without a second login loop", async (t) => {
+  const e = setup(t);
+  e.on.submit = () => response({}, 501);
+  e.on.confirm = () => 0;
+  const a = e.article();
+  const b = e.article("10.5555/not-submitted");
+  const batch = PdfFetcher.submitSelectedItems([a, b]);
+  await setImmediate();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "new-session");
+  await e.tick(1000);
+  await batch;
+  assert.equal(e.calls.submit.length, 2);
+  assert.equal(e.calls.prompts.length, 1);
+  assert.equal(e.calls.loginWindows.length, 1);
+  assert.equal(b.hasTag(tag), false);
+});
+
+for (const stage of ["list", "url"]) {
+  test(`L11 auto ${stage} expiry resumes the submitted task without submitting twice`, async (t) => {
+    const e = setup(t);
+    const a = e.article("10.5555/auto-a");
+    const b = e.article("10.5555/auto-b");
+    e.on.list = () => response({ dataList: [match(a), match(b)] });
+    e.on[stage] = () => response({}, 501);
+    await e.lookup(a.doi + " " + b.doi, [a, b]);
+    await setImmediate();
+    await e.tick();
+    assert.equal(e.calls.notices.length, 1);
+    assert.equal(e.calls.loginWindows.length, 0);
+    assert.equal(a.hasTag(tag), true);
+    e.on.list = () => response({ dataList: [match(a), match(b)] });
+    delete e.on.url;
+    e.calls.notices[0].buttons.get("login")();
+    const win = e.calls.loginWindows[0];
+    win.load();
+    win.storage.set("token", "new-session");
+    await e.tick(1000);
+    await e.tick();
+    assert.deepEqual(e.calls.submit.map(b => b.content), [a.doi, b.doi]);
+    assert.deepEqual(e.calls.imports.map(o => o.parentItemID), [a.id, b.id]);
+    assert.equal(a.hasTag(tag), false);
+  });
+}
+
+test("L12 paused automatic queue keeps new items and rechecks PDF and library state on resume", async (t) => {
+  const e = setup(t);
+  e.prefs.set(token, "");
+  const a = e.article("10.5555/a");
+  const b = e.article("10.5555/b");
+  const c = e.article("10.5555/c");
+  const d = e.article("10.5555/d");
+  await e.lookup([a, b, c].map(i => i.doi).join(" "), [a, b, c]);
+  await setImmediate();
+  await e.lookup(d.doi, [d]);
+  e.attach(a, "pdf");
+  b.deleted = true;
+  c.libraryID = 2;
+  e.prefs.set(token, "new-token");
+  await setImmediate();
+  assert.deepEqual(e.calls.submit.map(b => b.content), [d.doi]);
+  assert.equal(e.calls.notices.length, 1);
+});
+
+test("L13 disabling automatic fetch while paused prevents login completion from restarting it", async (t) => {
+  const e = setup(t);
+  e.prefs.set(token, "");
+  const a = e.article();
+  await e.lookup(a.doi, [a]);
+  await setImmediate();
+  e.calls.notices[0].buttons.get("login")();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "new-session");
+  e.toggle(false);
+  await e.tick(1000);
+  assert.equal(e.calls.submit.length, 0);
+  e.toggle(true);
+  await e.tick();
+  assert.equal(e.calls.submit.length, 0);
+});
+
+test("L14 uncertain submissions are not automatically retried after token replacement", async (t) => {
+  const e = setup(t);
+  const a = e.article();
+  e.on.submit = () => { throw new Error("response lost"); };
+  await e.lookup(a.doi, [a]);
+  await setImmediate();
+  delete e.on.submit;
+  e.prefs.set(token, "new-token");
+  await e.lookup(a.doi, [a]);
+  await e.tick();
+  assert.equal(e.calls.submit.length, 1);
+  assert.equal(e.calls.notices.length, 0);
+});
+
+test("L15 unavailable embedded browser leaves manual token settings usable", async (t) => {
+  const e = setup(t);
+  e.on.openError = true;
+  assert.equal(await JlylLogin.open(), false);
+  assert.equal(e.prefs.get(token), "mock-token");
+  assert.equal(e.calls.list.length, 0);
+});
+
+test("L16 remote login works without a parent-process contentWindow and releases its actor", async (t) => {
+  const e = setup(t);
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  delete win.browser.contentWindow;
+  win.storage.set("token", JSON.stringify("remote-session"));
+  await e.tick(1000);
+  assert.equal(await login, true);
+  assert.equal(e.prefs.get(token), "remote-session");
+  assert.deepEqual(e.calls.actors[0], {
+    name: "PdfFetcherLogin",
+    options: { child: { esModuleURI: "chrome://pdf-fetcher/content/loginActor.mjs" },
+      matches: ["https://jlyl.jlss.vip/*"], allFrames: false }
+  });
+  assert.deepEqual(e.calls.actorQueries, ["pdf-fetcher:readToken"]);
+  JlylLogin.shutdown();
+  assert.deepEqual(e.calls.actors.at(-1), { removed: "PdfFetcherLogin" });
+});
+
+test("L17 older nonremote browsers retain the direct-window fallback", async (t) => {
+  const e = setup(t);
+  delete ChromeUtils.registerWindowActor;
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "nonremote-session");
+  await e.tick(1000);
+  assert.equal(await login, true);
+  assert.equal(e.calls.actorQueries.length, 0);
+});
+
+test("L18 login actor answers only its explicit query at the official origin", () => {
+  const source = readFileSync(new URL("../addon/content/loginActor.mjs", import.meta.url), "utf8");
+  const Actor = runInNewContext(source.replace("export class", "class") + "; PdfFetcherLoginChild;", {
+    JSWindowActorChild: class {}
+  });
+  const actor = new Actor();
+  let reads = 0;
+  actor.contentWindow = { location: { origin: "https://unrelated.invalid" },
+    localStorage: { getItem() { reads++; return "mock-session"; } } };
+  assert.equal(actor.receiveMessage({ name: "pdf-fetcher:readToken" }), "");
+  actor.contentWindow.location.origin = "https://jlyl.jlss.vip";
+  assert.equal(actor.receiveMessage({ name: "other-message" }), "");
+  assert.equal(reads, 0);
+  assert.equal(actor.receiveMessage({ name: "pdf-fetcher:readToken" }), "mock-session");
+  assert.equal(reads, 1);
+});
+
+test("L19 cancellation during an actor query cannot send the returned credential", async (t) => {
+  const e = setup(t);
+  const pending = Promise.withResolvers();
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.browser.browsingContext.currentWindowGlobal.getActor = () => ({ sendQuery: () => pending.promise });
+  await e.tick(1000);
+  win.close();
+  assert.equal(await login, false);
+  pending.resolve("cancelled-session");
+  await setImmediate();
+  assert.equal(e.calls.list.length, 0);
+  assert.equal(e.prefs.get(token), "mock-token");
 });

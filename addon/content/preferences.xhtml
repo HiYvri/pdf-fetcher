@@ -6,12 +6,14 @@
   style="gap: 16px; line-height: 1.5;"
 >
   <vbox style="gap: 8px;">
-    <html:p style="margin: 0;">本插件向聚联医疗网站提交文献查询任务，但Zotero无法自动获取账号登录状态，需手动填写聚联医疗网站Token（登陆令牌）。</html:p>
+    <html:p style="margin: 0;">登录聚联医疗后即可提交文献查询。请在官网窗口完成验证，插件会保存本机登录状态；会话有效期由聚联决定。</html:p>
+    <hbox><button id="pdf-fetcher-login" label="登录聚联医疗"/></hbox>
     <html:div><html:a id="pdf-fetcher-project" href="__homepage__">项目主页（GitHub）</html:a></html:div>
   </vbox>
 
-  <vbox style="gap: 8px;">
-    <html:h3 style="margin: 0; font-size: 1em;">Token（登录令牌）获取方法</html:h3>
+  <html:details>
+    <html:summary style="cursor: pointer; font-weight: 600;">手动填写 Token（备用方式）</html:summary>
+    <vbox style="gap: 8px; margin-top: 8px;">
     <html:ol style="margin: 0; padding-inline-start: 1.6em; display: grid; gap: 4px;">
       <html:li>在浏览器登录聚联医疗网站。</html:li>
       <html:li>打开浏览器开发者工具，进入应用（Application）→ 本地存储（Local Storage）。</html:li>
@@ -21,7 +23,7 @@
     <html:label for="pdf-fetcher-token" style="font-weight: 600;">Token</html:label>
     <html:input
       id="pdf-fetcher-token"
-      type="text"
+      type="password"
       preference="__prefsPrefix__.token"
       style="width: 100%; box-sizing: border-box; margin: 0;"
     ></html:input>
@@ -31,7 +33,8 @@
       <button id="pdf-fetcher-save" label="保存设置"/>
       <button id="pdf-fetcher-clear-token" label="清除 Token"/>
     </hbox>
-  </vbox>
+    </vbox>
+  </html:details>
 
   <vbox style="gap: 8px; padding-top: 16px; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);">
     <html:label style="display: flex; align-items: center; gap: 8px; font-weight: 600;">

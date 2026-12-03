@@ -1,5 +1,6 @@
 import { homepage } from "../../package.json";
 import { autoFetchPref, tokenPref } from "../utils/preferences";
+import { JlylLogin } from "./JlylLogin";
 
 export class Preferences {
   private static lastActionAt = 0;
@@ -35,6 +36,12 @@ export class Preferences {
 
     this.bind(doc, "pdf-fetcher-open-site", () => {
       Zotero.launchURL("https://jlyl.jlss.vip");
+    });
+
+    this.bind(doc, "pdf-fetcher-login", () => {
+      void JlylLogin.open().then((success) => {
+        if (success && !win.closed) tokenInput.value = String(Zotero.Prefs.get(tokenPref) || "");
+      });
     });
 
     this.bind(doc, "pdf-fetcher-save", () => {
