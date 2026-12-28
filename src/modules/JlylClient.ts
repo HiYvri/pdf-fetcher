@@ -42,7 +42,7 @@ export class JlylClient {
     return this.requestJSON("/search/trans", { content: metadata.queryText });
   }
 
-  static async listTasks(token?: string): Promise<JlylTaskRecord[]> {
+  static async listTasks(token = this.getSettings().token): Promise<JlylTaskRecord[]> {
     const response = await this.requestJSON("/task/myHelpList", {
       currentPage: 1,
       pageSize: 20,
@@ -53,6 +53,16 @@ export class JlylClient {
       }
     }, token);
     const payload = response?.data;
+    // An expired token can also produce code 200 with data: {} here.
+    if (payload && typeof payload === "object" && !Array.isArray(payload)
+      && Object.keys(payload).length === 0) {
+      const account = await this.requestJSON("/yhgl/user/userInfo", {}, token);
+      if (!account.data || typeof account.data !== "object" || Array.isArray(account.data)
+        || Object.keys(account.data).length === 0) {
+        throw new JlylUnexpectedResponseError("暂时无法确认聚联医疗登录状态。");
+      }
+      return [];
+    }
     const rows = payload?.dataList ?? payload?.list ?? payload?.records;
 
     if (!Array.isArray(rows) || rows.some((row) => !row || typeof row !== "object"

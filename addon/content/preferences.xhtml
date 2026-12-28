@@ -7,7 +7,10 @@
 >
   <vbox style="gap: 8px;">
     <html:p style="margin: 0;">登录聚联医疗后即可提交文献查询。请在官网窗口完成验证，插件会保存本机登录状态；会话有效期由聚联决定。</html:p>
-    <hbox><button id="pdf-fetcher-login" label="登录聚联医疗"/></hbox>
+    <hbox align="center" style="gap: 12px; flex-wrap: wrap;">
+      <button id="pdf-fetcher-login" label="登录聚联医疗"/>
+      <html:span role="status" aria-live="polite">登录状态：<html:strong id="pdf-fetcher-login-status">正在检查…</html:strong></html:span>
+    </hbox>
     <html:div><html:a id="pdf-fetcher-project" href="__homepage__">项目主页（GitHub）</html:a></html:div>
   </vbox>
 

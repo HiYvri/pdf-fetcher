@@ -54,7 +54,7 @@ function setup(t, { enabled = true, version = "10.0.7" } = {}) {
   const sessions = new Map();
   const values = new Map();
   const observers = new Map();
-  const calls = { submit: [], list: [], url: [], imports: [], messages: [], logs: [], links: [],
+  const calls = { submit: [], list: [], account: [], url: [], imports: [], messages: [], logs: [], links: [],
     prompts: [], notices: [], loginWindows: [], tokens: [], actorQueries: [], actors: [] };
   const on = {};
   const normalized = (name, full) => full ? name : `extensions.zotero.${name}`;
@@ -195,13 +195,14 @@ function setup(t, { enabled = true, version = "10.0.7" } = {}) {
       request(_method, url, options) {
         assert.match(url, /^https:\/\/api\.jlss\.vip\//);
         const kind = {
-          "/search/trans": "submit", "/task/myHelpList": "list", "/task/clickDownload": "url"
+          "/search/trans": "submit", "/task/myHelpList": "list", "/task/clickDownload": "url",
+          "/yhgl/user/userInfo": "account"
         }[new URL(url).pathname];
         const body = JSON.parse(options.body);
         calls.tokens.push(options.headers.token);
         calls[kind].push(body);
         return on[kind]?.(body) ?? {
-          submit: response(), list: response({ dataList: [] }),
+          submit: response(), list: response({ dataList: [] }), account: response({ id: 1 }),
           url: response({ code: 0, data: "https://example.invalid/signed.pdf" })
         }[kind];
       }
@@ -640,6 +641,70 @@ test("T22 Connector tag and collection update preserves pending tag", async (t) 
   assert.equal(e.calls.submit.length, 1);
 });
 
+test("settings distinguish missing, valid, expired and unverifiable credentials", async (t) => {
+  const e = setup(t);
+  const status = {};
+  const win = { document: { getElementById: (id) => ({
+    "pdf-fetcher-token": {}, "pdf-fetcher-login-status": status
+  })[id] } };
+  e.prefs.set(token, "");
+  Preferences.registerPrefsScripts(win);
+  assert.equal(status.textContent, "未登录");
+  assert.equal(e.calls.list.length, 0);
+  e.prefs.set(token, "saved");
+  for (const [result, expected] of [
+    [response({}), "已登录"], [response({}, 501), "登录已失效，请重新登录"],
+    [response({ dataList: null }), "暂时无法确认登录状态"]
+  ]) {
+    e.on.list = () => result;
+    Preferences.registerPrefsScripts(win);
+    assert.equal(status.textContent, "正在验证…");
+    await setImmediate();
+    assert.equal(status.textContent, expected);
+  }
+  assert.equal(e.calls.submit.length, 0);
+});
+
+test("settings reuse the verified login and check a manually saved token", async (t) => {
+  const e = setup(t);
+  e.prefs.set(token, "");
+  const button = () => Object.assign(new EventTarget(), { hasAttribute: () => false, setAttribute() {} });
+  const login = button(), save = button(), status = {}, input = {};
+  const fields = { "pdf-fetcher-token": input, "pdf-fetcher-login-status": status,
+    "pdf-fetcher-login": login, "pdf-fetcher-save": save };
+  Preferences.registerPrefsScripts({ document: { getElementById: (id) => fields[id] } });
+  login.dispatchEvent(new Event("command"));
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "candidate");
+  await e.tick(1000);
+  assert.equal(status.textContent, "已登录");
+  assert.equal(e.calls.list.length, 2);
+  Preferences.lastActionAt = 0;
+  input.value = "expired";
+  e.on.list = () => response({}, 501);
+  save.dispatchEvent(new Event("command"));
+  await setImmediate();
+  assert.equal(status.textContent, "登录已失效，请重新登录");
+  Preferences.lastActionAt = 0;
+});
+
+test("clearing the token supersedes an unfinished status check", async (t) => {
+  const e = setup(t);
+  const pending = Promise.withResolvers();
+  e.on.list = () => pending.promise;
+  const clear = Object.assign(new EventTarget(), { hasAttribute: () => false, setAttribute() {} });
+  const status = {};
+  const fields = { "pdf-fetcher-token": {}, "pdf-fetcher-login-status": status,
+    "pdf-fetcher-clear-token": clear };
+  Preferences.registerPrefsScripts({ document: { getElementById: (id) => fields[id] } });
+  clear.dispatchEvent(new Event("command"));
+  assert.equal(status.textContent, "未登录");
+  pending.resolve(response({ dataList: [] }));
+  await setImmediate();
+  assert.equal(status.textContent, "未登录");
+});
+
 test("T23 settings open link and persist switch instantly", async (t) => {
   const e = setup(t, { enabled: false });
   function prefsWindow() {
@@ -781,9 +846,56 @@ test("L05 login reads only the official origin and waits for a new candidate aft
   assert.equal(e.calls.list.length, 3);
 });
 
+test("empty help response cannot override an expired account in settings or login", async (t) => {
+  const e = setup(t);
+  e.on.list = () => response({});
+  e.on.account = () => response({}, 501);
+  const status = {};
+  Preferences.registerPrefsScripts({ document: { getElementById: (id) => ({
+    "pdf-fetcher-token": {}, "pdf-fetcher-login-status": status
+  })[id] } });
+  await setImmediate();
+  assert.equal(status.textContent, "登录已失效，请重新登录");
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "stale");
+  await e.tick(1000);
+  assert.equal(win.closed, false);
+  assert.equal(e.prefs.get(token), "mock-token");
+  delete e.on.account;
+  win.storage.set("token", "fresh");
+  await e.tick(1000);
+  assert.equal(await login, true);
+  assert.equal(e.prefs.get(token), "fresh");
+  assert.equal(e.calls.submit.length, 0);
+});
+
+test("empty help and empty account cannot prove authentication", async (t) => {
+  const e = setup(t);
+  e.on.list = () => response({});
+  e.on.account = () => response({});
+  await assert.rejects(JlylClient.listTasks("candidate"), JlylUnexpectedResponseError);
+});
+
+test("L06 an empty help response requires account checks before and after closing", async (t) => {
+  const e = setup(t);
+  const login = JlylLogin.open();
+  const win = e.calls.loginWindows[0];
+  win.load();
+  win.storage.set("token", "new-candidate");
+  e.on.list = () => response({});
+  await e.tick(1000);
+  assert.equal(await login, true);
+  assert.equal(e.calls.list.length, 2);
+  assert.equal(e.calls.account.length, 2);
+  assert.deepEqual(e.calls.tokens, Array(4).fill("new-candidate"));
+  assert.equal(e.prefs.get(token), "new-candidate");
+});
+
 test("L06 malformed task lists never validate a login, but empty lists are valid", async (t) => {
   const e = setup(t);
-  for (const data of [{}, { dataList: null }, { dataList: [null] }, { dataList: ["row"] }]) {
+  for (const data of [null, [], { unexpected: true }, { dataList: null }, { dataList: [null] }, { dataList: ["row"] }]) {
     e.on.list = () => response(data);
     await assert.rejects(JlylClient.listTasks("candidate"), JlylUnexpectedResponseError);
   }
